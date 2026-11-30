@@ -81,6 +81,8 @@ function defaultState(){
     categories:['Fruita i verdura','Carn i peix','Làctics i ous','Pa i fornats','Despensa','Begudes','Congelats','Neteja','Altres'],
     recipes:[],
     menu:{},                 /* "YYYY-MM-DD|slot" -> [{recipeId,diners}] */
+    menuSeries:[],           /* sèries de menús recurrents {id,every,startDate,slot,recipeId|note,diners,by} */
+    menuSeriesEx:[],         /* excepcions: ocurrències esborrades d'una sèrie {seriesId,date} */
     shopping:{items:[],stale:false},
     currentViewer:'',        /* id de qui mira l'app; '' = sense filtre */
     shoppingLists:[],
@@ -110,6 +112,8 @@ try{
   if(!Array.isArray(S.categories)||!S.categories.length) S.categories=defaultState().categories;
   if(!Array.isArray(S.recipes)) S.recipes=[];
   if(typeof S.menu!=='object'||!S.menu) S.menu={};
+  if(!Array.isArray(S.menuSeries)) S.menuSeries=[];
+  if(!Array.isArray(S.menuSeriesEx)) S.menuSeriesEx=[];
   if(!Array.isArray(S.receipts)) S.receipts=[];
   if(!Array.isArray(S.settlements)) S.settlements=[];
   if(!Array.isArray(S.shoppingLists)) S.shoppingLists=[];
@@ -318,6 +322,7 @@ function pushToGist(state) {
     }
     if(!r.ok)throw new Error(`GitHub error ${r.status}`);
     try{noteSync(true,'push');}catch(e){}
+    try{markJoined();}catch(e){}   /* qui escriu a la gist ja n'és partícip */
     return r.json();
   })
   .catch(err=>{
@@ -363,6 +368,8 @@ function _curCols(){
     categories:S.categories||[],
     settlements:S.settlements||[],
     balanceAdjusts:S.balanceAdjusts||[],
+    menuSeries:S.menuSeries||[],
+    menuSeriesEx:S.menuSeriesEx||[],
     diners:S.diners
   };
 }
@@ -423,6 +430,8 @@ function stampLocalChanges(){
   cmp('cat',prev.categories,c.categories,x=>x);
   cmp('settlement',prev.settlements,c.settlements,s=>JSON.stringify(s));
   cmp('adjust',prev.balanceAdjusts,c.balanceAdjusts,a=>JSON.stringify(a));
+  cmp('series',prev.menuSeries,c.menuSeries,r=>r.id);
+  cmp('sexc',prev.menuSeriesEx,c.menuSeriesEx,x=>x.seriesId+'|'+x.date);
   if(prev.diners!==c.diners)S._dinersT=now;
   if(_blob()!==before){
     /* hi ha hagut un canvi real (creació, EDICIÓ o esborrat) -> qui i quan.
@@ -605,6 +614,10 @@ function mergeStates(local, remote) {
      dispositiu esborra, esborrat es queda (sense adopt: el guanyador de
      pick ja és l'objecte sencer correcte) */
   out.people=mergeArr('person',local.people,remote.people,p=>p.id);
+  /* sèries de menús recurrents: regla per id; excepcions (ocurrències
+     esborrades a mà) en unió per sèrie+data, amb _lm/_del */
+  out.menuSeries=mergeArr('series',(local.menuSeries||[]),(remote.menuSeries||[]),r=>r.id);
+  out.menuSeriesEx=mergeArr('sexc',(local.menuSeriesEx||[]),(remote.menuSeriesEx||[]),x=>x.seriesId+'|'+x.date);
   out._syncedAt=Math.max(local._syncedAt||0,remote._syncedAt||0);
   /* mapa de noms: local + remot, per resoldre recipeIds aliens en render */
   const names=Object.assign({},remote._recipeNames||{},local._recipeNames||{});
@@ -630,6 +643,7 @@ function applyRemote(remote){
     o.deletedLists||[],
     o.shopping||{},o.categories||[],o.diners,
     (o.people||[]).map(p=>p.id+'|'+p.name+'|'+p.color),
+    o.menuSeries||[],o.menuSeriesEx||[],
     o.balanceAdjusts||[],o._lm||{},o._del||{},o._dinersT||0,
     o.lastEdit||null
   ]);
@@ -646,15 +660,40 @@ function applyRemote(remote){
    Abans save() feia pushToGist(S) directament: si B escrivia sense haver
    rebut l'últim d'A, el blob vell de B ESBOBRAVA els canvis d'A del gist.
    Ara tot passa per runSync, que primer incorpora l'estat remot. */
-/* dispositiu FRESH (localStorage buit a l'arrencada): el seed local crea
-   receptes/menú amb ids propis i _lm = ara, així que el merge els donaria
-   prioritat sobre l'estat ja existent del gist (pèrdua de dades a l'altre
-   costat). En aquest cas ADOPTA l'estat remot sencer. */
-let WAS_FRESH=false;
-try{WAS_FRESH=!localStorage.getItem(LS_KEY);}catch(e){}
+/* ===== incorporació d'un dispositiu NOU a una gist ja existent =====
+   El primer cop que aquest dispositiu sincronitza amb aquesta gist ADOPTA
+   l'últim punt d'actualitzacions TAL QUAL. Abans es feia un merge i el seed
+   local (usuaris d'exemple "Roser"/"Paolo" + menú de la setmana) s'hi
+   barrejava: creava DOS USUARIS NOUS a cada incorporació i trepitjava el
+   calendari de menús existent (els timestamps locals del seed eren els més
+   recents i guanyaven el merge). La incorporació queda desada per dispositiu
+   i per gist a localStorage; els canvis posteriors van pel merge normal. */
+const JOIN_KEY='midweek_joined';
+function joinedGistId(){try{return localStorage.getItem(JOIN_KEY)||'';}catch(e){return '';}}
+function markJoined(id){try{localStorage.setItem(JOIN_KEY,id||((GIST_CFG&&GIST_CFG.gistId)||''));}catch(e){}}
+/* MIGRACIÓ: els dispositius que ja sincronitzaven ABANS d'aquesta versió
+   (tenen registre d'alguna sincronització correcta) es consideren units —
+   si adoptessin de cop perdrien els seus canvis locals encara no pujats. */
+try{
+  if(getGistCfg()&&!localStorage.getItem(JOIN_KEY)){
+    const si=JSON.parse(localStorage.getItem('midweek_syncinfo')||'null');
+    if(si&&(si.lastOk||si.lastPushOk))markJoined(getGistCfg().gistId);
+  }
+}catch(e){}
 function adoptRemote(remote){
-  ['settings','currentUser','anonymous'].forEach(k=>{delete remote[k];});
-  Object.keys(remote).forEach(k=>{S[k]=remote[k];});
+  /* incorporació EXACTA: res del que aquest dispositiu tingui abans (seed
+     d'exemple, proves…) no hi sobreviu, ni es barreja */
+  const r=JSON.parse(JSON.stringify(remote));
+  delete r.settings;delete r.currentUser;delete r.anonymous;delete r.ui;
+  Object.keys(S).forEach(k=>{
+    if(k==='settings'||k==='ui'||k==='currentUser'||k==='anonymous')return;
+    if(!(k in r))delete S[k];
+  });
+  Object.keys(r).forEach(k=>{S[k]=r[k];});
+  if(!Array.isArray(S.menuSeries))S.menuSeries=[];
+  if(!Array.isArray(S.menuSeriesEx))S.menuSeriesEx=[];
+  /* un cop incorporat a dades compartides, el seed d'exemple no pot tornar */
+  S.seedDone=true;
   persistLocal();
 }
 let syncIntervalId = null;
@@ -674,10 +713,18 @@ function runSync(){
     /* undefined = error de xarxa -> NO push (evita ceguesa); null = gist buit */
     if(remote===undefined)return false;
     let changed=false;
-    if(remote&&WAS_FRESH){
-      /* primer contacte amb un gist ja poblat: adopta-ho tot (el meu seed
-         local no té per què barrejar-s'hi ni guanyar-li) */
-      adoptRemote(remote);WAS_FRESH=false;changed=true;
+    if(remote&&joinedGistId()!==(GIST_CFG&&GIST_CFG.gistId)){
+      /* DISPOSITIU NOU QUE S'INCORPORA: adopta l'últim punt d'actualitzacions
+         tal qual (el merge faria reviure el seed local: usuaris "Roser"/
+         "Paolo" duplicats i un calendari que trepitjava l'existent) */
+      adoptRemote(remote);markJoined();changed=true;
+      /* si encara no havia triat identitat (o la triada no existeix a
+         l'estat compartit), que es presenti amb la gent de veritat */
+      try{
+        const u=(typeof getMyIdentity==='function')?getMyIdentity():null;
+        const me=(u&&typeof personById==='function')?personById(u.id):null;
+        if(!me&&typeof openIdentityModal==='function')openIdentityModal();
+      }catch(e){}
     } else if(remote)changed=applyRemote(remote);
     /* push només si el payload local difereix del remot (hi ha canvis
        locals pendents de puxar, o el merge ha produit quelcom nou).
@@ -1179,7 +1226,7 @@ function renderMenu(){
         chips+='<div class="'+chipCls+'"'+chipStyle+' draggable="true" data-key="'+key+'" data-idx="'+idx+'" data-id="open-meal">'
           +'<span class="t">'+emo+' '+((r&&!r._ghost)?'<a class="meal-link" data-recipe="'+r.id+'" title="Obre la fitxa de la recepta">'+esc(name)+'</a>':esc(name))+'</span>'
           +(excerpt?'<span class="x2 tiny muted">'+esc(excerpt)+'</span>':'')
-          +'<span class="s">👥 '+m.diners+(r?'':' · 📝')+'</span>'
+          +'<span class="s">👥 '+m.diners+(r?'':' · 📝')+(m.seriesId?' · 🔁':'')+'</span>'
           +(m.by&&personById(m.by)?'<span class="by-chip" title="Posat per '+esc(personById(m.by).name)+'"><span class="dotc" style="background:'+esc(personById(m.by).color)+'"></span>'+esc(personById(m.by).name)+'</span>':'')
           +'<button class="x" data-del-key="'+key+'" data-del-idx="'+idx+'" title="Elimina">✕</button></div>';
       });
@@ -1191,20 +1238,59 @@ function renderMenu(){
   tbl.innerHTML=html+'</tbody>';
 }
 
-function pushMeal(key,meal){
+function pushMeal(key,meal,recur){
   /* marca qui ha posat l'àpat (usuari actiu; anònim queda sense marca) */
   if(S.currentUser){
     const me=personById(S.currentUser);
     if(me){meal.by=S.currentUser;}
   }
-  (S.menu[key]=S.menu[key]||[]).push(meal);
+  addMealRaw(key,meal,recur);
   save();renderMenu();markStale();
+}
+/* sense save/render (útil per afegir varis àpats d'un cop) */
+function addMealRaw(key,meal,recur){
+  if(recur==='week'||recur==='month'){
+    const sid=uid();
+    meal.seriesId=sid;
+    S.menuSeries=S.menuSeries||[];
+    S.menuSeries.push({id:sid,every:recur,startDate:key.split('|')[0],slot:key.split('|')[1],
+      recipeId:meal.recipeId||null,note:meal.note||'',color:meal.color||'',
+      diners:meal.diners,by:meal.by||''});
+    (S.menu[key]=S.menu[key]||[]).push(meal);
+    ensureSeries(); /* materialitza les properes ocurrències */
+  }else{
+    (S.menu[key]=S.menu[key]||[]).push(meal);
+  }
 }
 function removeMeal(key,idx){
   const arr=S.menu[key]||[];
   arr.splice(idx,1);
   if(!arr.length)delete S.menu[key];
   save();renderMenu();markStale();
+}
+/* eliminació des de la UI: si l'àpat pertany a una sèrie recurrent, pregunta
+   si vol dir només aquest dia o tota la sèrie */
+function confirmRemoveMeal(key,idx){
+  const m=(S.menu[key]||[])[idx];
+  if(!m||!m.seriesId){pushBackup('Eliminar àpat');removeMeal(key,idx);return;}
+  const rule=(S.menuSeries||[]).find(r=>r.id===m.seriesId);
+  const rep=(rule&&rule.every==='month')?'el mateix dia de cada mes':'cada setmana';
+  openModal('<h2>Eliminar àpat recurrent</h2>'
+    +'<p class="muted\">Aquest àpat es repeteix <b>'+rep+'</b>. Què vols eliminar?</p>'
+    +'<div class="modal-foot"><button class="btn" id="recCancel">Cancel·la</button>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap\">'
+    +'<button class="btn" id="recOne">Només aquest dia</button>'
+    +'<button class="btn btn-danger" id="recAll">Tota la sèrie</button></div></div>');
+  $('#recCancel').onclick=closeModal;
+  $('#recOne').onclick=()=>{
+    exceptSeries(m.seriesId,key.split('|')[0]);
+    removeMeal(key,idx);closeModal();toast('Eliminat només d’aquest dia');
+  };
+  $('#recAll').onclick=()=>{
+    pushBackup('Eliminar sèrie recurrent');
+    removeSeries(m.seriesId);save();renderMenu();markStale();closeModal();
+    toast('Sèrie recurrent eliminada');
+  };
 }
 function markStale(){
   if(S.shopping.items.length){
@@ -1216,6 +1302,80 @@ function markStale(){
     if(l._fromMenu&&(l.items||[]).some(i=>!i.done)){l._stale=true;touched=true;}
   });
   if(touched||S.shopping.stale){save();updateShopStatus();renderLists();}
+}
+
+/* ============================================================
+   MENÚS RECURRENTS ("cada setmana" / "el mateix dia de cada mes")
+   La sèrie es materialitza com a entrades normals del menú (claus
+   data|slot) perquè el sync, la llista de compra i la impressió
+   funcionin igual; cada ocurrència porta seriesId. Les eliminacions
+   puntuals es registren a menuSeriesEx perquè no es regenerin.
+   ============================================================ */
+function seriesDates(rule,untilIso){
+  const out=[];
+  const start=rule.startDate;
+  if(rule.every==='week'){
+    const d=new Date(start+'T00:00:00');
+    for(let i=0;i<260;i++){
+      const s=iso(d);
+      if(s>untilIso)break;
+      out.push(s);
+      d.setDate(d.getDate()+7);
+    }
+  }else{ /* month: el mateix dia de cada mes (si el mes no el té, s'omet) */
+    const s0=new Date(start+'T00:00:00');
+    const day=s0.getDate();
+    for(let i=0;i<48;i++){
+      const t=new Date(s0.getFullYear(),s0.getMonth()+i,1);
+      const dim=new Date(t.getFullYear(),t.getMonth()+1,0).getDate();
+      if(day>dim)continue;
+      t.setDate(day);
+      const s=iso(t);
+      if(s>untilIso)break;
+      out.push(s);
+    }
+  }
+  return out;
+}
+/* materialitza les ocurrències FUTURES que manquin (idempotent: el que ja
+   existeix o és excepció no es toca). Retorna true si hi ha hagut canvis. */
+function ensureSeries(){
+  const rules=S.menuSeries||[];
+  if(!rules.length)return false;
+  const today=todayIso();
+  const until=iso(new Date(Date.now()+400*86400000)); /* ≈13 mesos d'horitzó */
+  const ex=new Set((S.menuSeriesEx||[]).map(x=>x.seriesId+'|'+x.date));
+  let changed=false;
+  rules.forEach(rule=>{
+    seriesDates(rule,until).forEach(day=>{
+      if(day<today)return;          /* el passat ja està escrit: no es regenera */
+      if(ex.has(rule.id+'|'+day))return;
+      const key=day+'|'+rule.slot;
+      const arr=S.menu[key]=S.menu[key]||[];
+      if(arr.some(m=>m&&m.seriesId===rule.id))return;
+      const m={recipeId:rule.recipeId||null,note:rule.note||'',
+               diners:rule.diners||2,seriesId:rule.id};
+      if(rule.color)m.color=rule.color;
+      if(rule.by)m.by=rule.by;
+      arr.push(m);changed=true;
+    });
+  });
+  return changed;
+}
+/* excepció: aquesta ocurrència s'ha esborrat a mà i no s'ha de regenerar */
+function exceptSeries(seriesId,date){
+  S.menuSeriesEx=S.menuSeriesEx||[];
+  if(!S.menuSeriesEx.some(x=>x.seriesId===seriesId&&x.date===date))
+    S.menuSeriesEx.push({seriesId:seriesId,date:date});
+}
+/* elimina tota la sèrie: regla, ocurrències i excepcions */
+function removeSeries(seriesId){
+  S.menuSeries=(S.menuSeries||[]).filter(r=>r.id!==seriesId);
+  S.menuSeriesEx=(S.menuSeriesEx||[]).filter(x=>x.seriesId!==seriesId);
+  Object.keys(S.menu).forEach(k=>{
+    S.menu[k]=(S.menu[k]||[]).filter(m=>m&&m.seriesId!==seriesId);
+    if(!S.menu[k].length)delete S.menu[k];
+  });
 }
 function updateShopStatus(){
   const el=$('#shopStatus');if(!el)return;
@@ -1243,6 +1403,10 @@ function addMealFlow(key){
     +'<div class="row" style="margin-bottom:10px">'
     +'<button class="btn btn-sm" id="pickerFree" style="border-style:dashed">📝 Àpat lliure</button>'
     +'<button class="btn btn-sm btn-primary" id="pickerRandom">🎲 Afegeix un àpat aleatori</button>'
+    +'<div class="grow" style="min-width:210px"><label>Repeteix</label>'
+    +'<select id="recurSel"><option value="">Només aquest dia</option>'
+    +'<option value="week">🔁 Cada setmana (mateix dia)</option>'
+    +'<option value="month">📅 El mateix dia de cada mes</option></select></div>'
     +'</div>'
     +'<div class="row" style="margin-bottom:8px"><div style="min-width:230px"><label>Filtra per tipus</label>'
     +'<select id="tagSelect"><option value="__all">Totes</option>'
@@ -1259,7 +1423,7 @@ function addMealFlow(key){
     +'</select></div></div>'
     +(S.recipes.length?'<input id="pickerSearch" placeholder="Cerca recepta…"><div id="pickerList" style="max-height:44vh;overflow-y:auto;margin-top:10px"></div>'
               :'<p class="muted">Encara no hi ha receptes. Pots afegir un àpat lliure o crear-ne una a la pestanya Receptes.</p>'));
-  $('#pickerFree').onclick=()=>openFreeMeal(key,null);
+  $('#pickerFree').onclick=()=>openFreeMeal(key,null,recurOf());
   $('#pickerRandom').onclick=()=>{
     if(!S.recipes.length){toast('Encara no hi ha receptes.');return;}
     /* aleatori amb sentit: evita repetir la recepta ja posada al mateix dia (altre àpat) */
@@ -1268,7 +1432,7 @@ function addMealFlow(key){
     let pool=S.recipes.filter(r=>!other||r.id!==other.recipeId);
     if(!pool.length)pool=S.recipes;
     const r=pool[Math.floor(Math.random()*pool.length)];
-    pushMeal(key,{recipeId:r.id,diners:S.diners});
+    pushMeal(key,{recipeId:r.id,diners:S.diners},recurOf());
     closeModal();
     toast('🎲 '+r.name);
   };
@@ -1358,9 +1522,14 @@ const TAGS={__fish:'🐟 Peix i marisc',__meat:'🍖 Carn',__poultry:'🍗 Aus i
   list.addEventListener('click',e=>{
     const b=e.target.closest('[data-pick]');if(!b)return;
     const diners=Math.max(1,parseInt(b.closest('.shop-item').querySelector('[data-diners-input]').value,10)||S.diners);
-    pushMeal(key,{recipeId:b.dataset.pick,diners:diners});
+    pushMeal(key,{recipeId:b.dataset.pick,diners:diners},recurOf());
     closeModal();
   });
+}
+/* selecció de recurrència del modal d'afegir àpat ('' = només aquest dia) */
+function recurOf(){
+  const s=document.getElementById('recurSel');
+  return s?s.value:'';
 }
 
 /* àpat lliure (sense recepta): crear o editar.
@@ -1377,15 +1546,23 @@ function freeFieldRow(i,note,color){
         +'" data-color="'+c[0]+'" title="'+c[1]+'"'+(c[0]?' style="background:'+c[0]+'"':'')+'></button>').join('')
     +'</div></div>';
 }
-function openFreeMeal(key,idx){
+function openFreeMeal(key,idx,recurDefault){
   const editing=idx!=null?(S.menu[key]||[])[idx]:null;
   const first=editing?editing.note||'':'';
   const firstColor=editing?(editing.color||''):'';
+  const recurRow=editing?'':
+    '<div class="row" style="margin-top:8px"><div class="grow"><label>Repeteix</label>'
+    +'<select id="freeRecur">'
+    +'<option value="">Només aquest dia</option>'
+    +'<option value="week"'+(recurDefault==='week'?' selected':'')+'>🔁 Cada setmana (mateix dia)</option>'
+    +'<option value="month"'+(recurDefault==='month'?' selected':'')+'>📅 El mateix dia de cada mes</option>'
+    +'</select></div></div>';
   openModal('<h2>'+(editing?'Edita àpat lliure':'Àpat lliure')+'</h2>'
     +'<div id="freeFields">'+freeFieldRow(0,first,firstColor)+'</div>'
     +'<button type="button" class="btn btn-sm" id="freeAdd">＋ Afegir camp</button>'
     +'<div class="row" style="margin-top:10px"><div style="width:120px"><label>Comensals</label>'
     +'<input type="number" min="1" max="12" id="freeDiners" value="'+(editing?editing.diners:S.diners)+'"></div></div>'
+    +recurRow
     +'<div class="modal-foot"><span class="muted tiny">No genera ingredients a la llista de compra</span>'
     +'<div style="display:flex;gap:8px">'
     +(editing?'<button class="btn btn-danger btn-sm" id="freeDel">Elimina</button>':'')
@@ -1427,14 +1604,15 @@ function openFreeMeal(key,idx){
       vals.slice(1).forEach(v=>{(S.menu[key]=S.menu[key]||[]).push(makeFreeMeal(v.note,v.color,diners));});
       save();renderMenu();markStale();
     }else{
-      vals.forEach(v=>{(S.menu[key]=S.menu[key]||[]).push(makeFreeMeal(v.note,v.color,diners));});
+      const recur=$('#freeRecur')?$('#freeRecur').value:'';
+      vals.forEach(v=>{addMealRaw(key,makeFreeMeal(v.note,v.color,diners),recur);});
       save();renderMenu();markStale();
     }
     closeModal();
   };
   fields.querySelector('.fnote').addEventListener('keydown',e=>{if(e.key==='Enter')$('#freeOk').click();});
   const del=$('#freeDel');
-  if(del)del.onclick=()=>{pushBackup('Eliminar àpat «'+(editing.note||'')+'»');removeMeal(key,idx);closeModal();};
+  if(del)del.onclick=()=>{closeModal();confirmRemoveMeal(key,idx);};
 }
 
 /* editar àpat existent (recepta o lliure) */
@@ -1454,7 +1632,7 @@ function openMealEditor(key,idx){
     +(r&&!r._ghost?'<button class="btn" id="mealView">📖 Veure recepta</button>':'')
     +'<button class="btn btn-primary" id="mealOk">D\'acord</button></div></div>');
   $('#mealOk').onclick=()=>{m.diners=Math.max(1,parseInt($('#mealDiners').value,10)||2);save();renderMenu();markStale();closeModal();};
-  $('#mealDel').onclick=()=>{removeMeal(key,idx);closeModal();};
+  $('#mealDel').onclick=()=>{closeModal();confirmRemoveMeal(key,idx);};
   const mv=$('#mealView');
   if(mv)mv.onclick=()=>{closeModal();viewRecipe(r.id);};
 }
@@ -1462,7 +1640,7 @@ function openMealEditor(key,idx){
 /* events taula menú (delegació) */
 $('#menuTable').addEventListener('click',e=>{
   const del=e.target.closest('[data-del-key]');
-  if(del){removeMeal(del.dataset.delKey,+del.dataset.delIdx);return;}
+  if(del){confirmRemoveMeal(del.dataset.delKey,+del.dataset.delIdx);return;}
   const add=e.target.closest('[data-add-key]');
   if(add){addMealFlow(add.dataset.addKey);return;}
   const mealLink=e.target.closest('.meal-link');
@@ -1499,6 +1677,9 @@ document.addEventListener('drop',e=>{
     const arr=S.menu[dragData.key]||[];
     const m=arr.splice(dragData.idx,1)[0];
     if(arr&&!arr.length)delete S.menu[dragData.key];
+    /* moure una ocurrència recurrent la DESLLIGA de la sèrie (i la seva data
+       original queda com a excepció: no s'hi ha de regenerar) */
+    if(m&&m.seriesId){exceptSeries(m.seriesId,dragData.key.split('|')[0]);delete m.seriesId;}
     (S.menu[key]=S.menu[key]||[]).push(m);
     save();renderMenu();markStale();
   }
@@ -1506,9 +1687,9 @@ document.addEventListener('drop',e=>{
 });
 
 /* navegació setmanal */
-$('#prevWeek').onclick=()=>{weekStart=new Date(weekStart.getTime()-7*86400000);S.ui.weekStart=iso(weekStart);save();renderWeekBar();renderMenu();};
-$('#nextWeek').onclick=()=>{weekStart=new Date(weekStart.getTime()+7*86400000);S.ui.weekStart=iso(weekStart);save();renderWeekBar();renderMenu();};
-$('#todayWeek').onclick=()=>{weekStart=mondayOf(new Date());S.ui.weekStart=iso(weekStart);save();renderWeekBar();renderMenu();};
+$('#prevWeek').onclick=()=>{weekStart=new Date(weekStart.getTime()-7*86400000);S.ui.weekStart=iso(weekStart);ensureSeries();save();renderWeekBar();renderMenu();};
+$('#nextWeek').onclick=()=>{weekStart=new Date(weekStart.getTime()+7*86400000);S.ui.weekStart=iso(weekStart);ensureSeries();save();renderWeekBar();renderMenu();};
+$('#todayWeek').onclick=()=>{weekStart=mondayOf(new Date());S.ui.weekStart=iso(weekStart);ensureSeries();save();renderWeekBar();renderMenu();};
 $('#dinersBtn').onclick=()=>{
   openModal('<h2>Comensals per defecte</h2><p class="muted">S\'aplica quan afegeixes receptes al menú.</p>'
     +'<input type="number" min="1" max="12" id="dinersInput" value="'+S.diners+'" style="max-width:120px">'
@@ -1524,7 +1705,14 @@ $('#clearMenuBtn').onclick=()=>{
   if(!n){toast('Aquesta setmana ja està buida.');return;}
   if(!confirm('Esborrar els '+n+' àpats de la setmana del '+fmtDate(mon)+'?'))return;
   pushBackup('Buidar la setmana del '+fmtDate(mon));
-  days.forEach(d=>{delete S.menu[d+'|dinars'];delete S.menu[d+'|sopars'];});
+  days.forEach(d=>{
+    /* les ocurrències recurrents esborrades queden com a excepcions (no es
+       regeneren); la sèrie en si continua viva a les altres setmanes */
+    (S.menu[d+'|dinars']||[]).concat(S.menu[d+'|sopars']||[]).forEach(m=>{
+      if(m&&m.seriesId)exceptSeries(m.seriesId,d);
+    });
+    delete S.menu[d+'|dinars'];delete S.menu[d+'|sopars'];
+  });
   save();renderMenu();markStale();
   toast('Setmana esborrada ('+n+' àpats)');
 };
@@ -1675,6 +1863,8 @@ function openRecipeModal(id,onSaved){
     pushBackup('Eliminar la recepta «'+r.name+'»');
     S.recipes=S.recipes.filter(x=>x.id!==r.id);
     Object.keys(S.menu).forEach(k=>{S.menu[k]=(S.menu[k]||[]).filter(m=>m.recipeId!==r.id);if(!S.menu[k].length)delete S.menu[k];});
+    /* les sèries recurrents d'aquesta recepta també s'han d'eliminar */
+    (S.menuSeries||[]).filter(x=>x.recipeId===r.id).forEach(x=>removeSeries(x.id));
     save();renderRecipes();renderMenu();markStale();closeModal();
     toast('Recepta eliminada');
   };
@@ -1836,6 +2026,7 @@ function capFirst(x){return x?x.charAt(0).toUpperCase()+x.slice(1):x;}
 
 function regenerateShoppingList(){
   /* regenera la llista ACTUAL des de tot el menú (botó legacy/selftest) */
+  if(ensureSeries())save();
   let l=curList();
   if(!l)l=ensureList();
   const prev=new Map((l.items||[]).map(i=>[i.name.toLowerCase()+'|'+(i.unit||''),i]));
@@ -2116,6 +2307,7 @@ function openGenerateListModal(){
   $('#genOk').onclick=()=>{
     const selDays=$$('#genDays .gen-day').filter(cb=>cb.checked).map(cb=>cb.dataset.iso);
     if(!selDays.length){toast('Tria almenys un dia.');return;}
+    if(ensureSeries())save(); /* les sèries recurrents han d'estar materialitzades */
     const name=$('#genListName').value.trim()||('Compra '+fmtDate(new Date(mon.getTime()+7*86400000)));
     const by=$('#genListBy').value;
     const l=ensureList(name,by);

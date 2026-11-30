@@ -1052,6 +1052,8 @@ function seed(){
    ============================================================ */
 function boot(doSeed){
   if(doSeed)seed();
+  /* materialitza les ocurrències futures de les sèries recurrents */
+  try{if(ensureSeries())save();}catch(e){}
 
   try{S.recipes.forEach(ensureTags);}catch(e){}
   try{if(typeof migrateCorpusCategories==='function')migrateCorpusCategories();}catch(e){}
