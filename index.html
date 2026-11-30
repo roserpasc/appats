@@ -97,7 +97,7 @@
     </div>
     <div class="extra-add">
       <input id="extraName" placeholder="Afegeix un producte (ex. paper higiènic)…">
-      <select id="extraCat" style="max-width:180px"></select>
+      <input id="extraQty" placeholder="Quantitat (ex. 2 kg)" style="max-width:170px">
       <button class="btn-primary" id="addExtraBtn">Afegeix</button>
     </div>
     <hr class="sep">
@@ -272,7 +272,7 @@
 <div id="toastSlot"></div>
 
 <script>
-const APP_VERSION='89';
+const APP_VERSION='90';
 /* Service worker: comprova actualitzacions activament (carrega + cada 5 min + al tornar a l'app) */
 if("serviceWorker" in navigator){
   const swReg=navigator.serviceWorker.register("sw.js").then(reg=>{

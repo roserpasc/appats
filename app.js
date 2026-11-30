@@ -83,6 +83,7 @@ function defaultState(){
     menu:{},                 /* "YYYY-MM-DD|slot" -> [{recipeId,diners}] */
     menuSeries:[],           /* sèries de menús recurrents {id,every,startDate,slot,recipeId|note,diners,by} */
     menuSeriesEx:[],         /* excepcions: ocurrències esborrades d'una sèrie {seriesId,date} */
+    absences:[],             /* "No assistiré" {id,key:'YYYY-MM-DD|slot',personId} */
     shopping:{items:[],stale:false},
     currentViewer:'',        /* id de qui mira l'app; '' = sense filtre */
     shoppingLists:[],
@@ -114,6 +115,7 @@ try{
   if(typeof S.menu!=='object'||!S.menu) S.menu={};
   if(!Array.isArray(S.menuSeries)) S.menuSeries=[];
   if(!Array.isArray(S.menuSeriesEx)) S.menuSeriesEx=[];
+  if(!Array.isArray(S.absences)) S.absences=[];
   if(!Array.isArray(S.receipts)) S.receipts=[];
   if(!Array.isArray(S.settlements)) S.settlements=[];
   if(!Array.isArray(S.shoppingLists)) S.shoppingLists=[];
@@ -370,6 +372,9 @@ function _curCols(){
     balanceAdjusts:S.balanceAdjusts||[],
     menuSeries:S.menuSeries||[],
     menuSeriesEx:S.menuSeriesEx||[],
+    absences:S.absences||[],
+    /* items de les llistes de compra (plans: s'han de poder esborrar de debò) */
+    listItems:(S.shoppingLists||[]).reduce((a,l)=>a.concat((l&&l.items)||[]),[]),
     diners:S.diners
   };
 }
@@ -432,6 +437,8 @@ function stampLocalChanges(){
   cmp('adjust',prev.balanceAdjusts,c.balanceAdjusts,a=>JSON.stringify(a));
   cmp('series',prev.menuSeries,c.menuSeries,r=>r.id);
   cmp('sexc',prev.menuSeriesEx,c.menuSeriesEx,x=>x.seriesId+'|'+x.date);
+  cmp('absence',prev.absences,c.absences,x=>x.id);
+  cmp('litem',prev.listItems,c.listItems,i=>i.id);
   if(prev.diners!==c.diners)S._dinersT=now;
   if(_blob()!==before){
     /* hi ha hagut un canvi real (creació, EDICIÓ o esborrat) -> qui i quan.
@@ -559,15 +566,19 @@ function mergeStates(local, remote) {
       if(v===undefined)return;
       const L=lm.get(id),R=rm.get(id);
       if(!L||!R){outL.push(v);return;}
-      /* els dos la tenen: items en unió amb done-union, camps segons _lm */
+      /* els dos la tenen: items amb _lm/_del PER ITEM ('litem') + done-union.
+         Abans era una unió simple: els elements esborrats a un dispositiu
+         (botó ✕) RESUSCITAVEN a cada cicle de sync — 'la X no funciona'. */
       const base=Object.assign({},v);
       const ci=a=>Array.isArray(a)?a.filter(i=>i&&i.id):[];
-      const im=new Map(ci(L.items).map(i=>[i.id,i]));
-      ci(R.items).forEach(i=>{
-        const ex=im.get(i.id);
-        im.set(i.id,ex?Object.assign({},ex,i,{done:!!(ex.done||i.done)}):i);
+      const li=ci(L.items),ri=ci(R.items);
+      const lim=new Map(li.map(i=>[i.id,i]));
+      const rim=new Map(ri.map(i=>[i.id,i]));
+      base.items=mergeArr('litem',li,ri,i=>i.id).map(i=>{
+        const a=lim.get(i.id),b=rim.get(i.id);
+        /* done-union es manté: marcat a qualsevol dispositiu = marcat */
+        return (a&&b)?Object.assign({},i,{done:!!(a.done||b.done)}):i;
       });
-      base.items=Array.from(im.values());
       if(R.createdBy&&!base.createdBy)base.createdBy=R.createdBy;
       outL.push(base);
     });
@@ -618,6 +629,8 @@ function mergeStates(local, remote) {
      esborrades a mà) en unió per sèrie+data, amb _lm/_del */
   out.menuSeries=mergeArr('series',(local.menuSeries||[]),(remote.menuSeries||[]),r=>r.id);
   out.menuSeriesEx=mergeArr('sexc',(local.menuSeriesEx||[]),(remote.menuSeriesEx||[]),x=>x.seriesId+'|'+x.date);
+  /* absències ("No assistiré"): per id amb _lm/_del */
+  out.absences=mergeArr('absence',(local.absences||[]),(remote.absences||[]),x=>x.id);
   out._syncedAt=Math.max(local._syncedAt||0,remote._syncedAt||0);
   /* mapa de noms: local + remot, per resoldre recipeIds aliens en render */
   const names=Object.assign({},remote._recipeNames||{},local._recipeNames||{});
@@ -643,7 +656,7 @@ function applyRemote(remote){
     o.deletedLists||[],
     o.shopping||{},o.categories||[],o.diners,
     (o.people||[]).map(p=>p.id+'|'+p.name+'|'+p.color),
-    o.menuSeries||[],o.menuSeriesEx||[],
+    o.menuSeries||[],o.menuSeriesEx||[],o.absences||[],
     o.balanceAdjusts||[],o._lm||{},o._del||{},o._dinersT||0,
     o.lastEdit||null
   ]);
@@ -1043,6 +1056,9 @@ function isDarkColor(hex){
   if(isNaN(r)||isNaN(g)||isNaN(b))return false;
   return (0.299*r+0.587*g+0.114*b)<150;
 }
+/* comensals per defecte d'un àpat nou = total d'usuaris d'Àppats */
+function defaultDiners(){return (S.people&&S.people.length)||S.diners||2;}
+
 function makeFreeMeal(note,color,diners){
   const m={recipeId:null,note:note,diners:diners};
   if(color)m.color=color;
@@ -1226,7 +1242,7 @@ function renderMenu(){
         chips+='<div class="'+chipCls+'"'+chipStyle+' draggable="true" data-key="'+key+'" data-idx="'+idx+'" data-id="open-meal">'
           +'<span class="t">'+emo+' '+((r&&!r._ghost)?'<a class="meal-link" data-recipe="'+r.id+'" title="Obre la fitxa de la recepta">'+esc(name)+'</a>':esc(name))+'</span>'
           +(excerpt?'<span class="x2 tiny muted">'+esc(excerpt)+'</span>':'')
-          +'<span class="s">👥 '+m.diners+(r?'':' · 📝')+(m.seriesId?' · 🔁':'')+'</span>'
+          +'<span class="s">👥 '+mealRealDiners(key,m)+(absencesFor(key).length?' (de '+m.diners+')':'')+(r?'':' · 📝')+(m.seriesId?' · 🔁':'')+'</span>'
           +(m.by&&personById(m.by)?'<span class="by-chip" title="Posat per '+esc(personById(m.by).name)+'"><span class="dotc" style="background:'+esc(personById(m.by).color)+'"></span>'+esc(personById(m.by).name)+'</span>':'')
           +'<button class="x" data-del-key="'+key+'" data-del-idx="'+idx+'" title="Elimina">✕</button></div>';
       });
@@ -1377,6 +1393,41 @@ function removeSeries(seriesId){
     if(!S.menu[k].length)delete S.menu[k];
   });
 }
+
+/* ============================================================
+   ASSISTÈNCIA ("No assistiré"): cadascú pot dir que no menja un
+   àpat concret i així qui cuina veu el número REAL de persones.
+   Registre per id (absences) perquè el sync de dos dispositius
+   simultanis no es perdi cap absència.
+   ============================================================ */
+function absencesFor(key){return (S.absences||[]).filter(a=>a&&a.key===key);}
+function mealRealDiners(key,m){return Math.max(0,(m.diners||0)-absencesFor(key).length);}
+function isAbsent(key,pid){return !!(pid&&(S.absences||[]).some(a=>a&&a.key===key&&a.personId===pid));}
+function toggleAbsent(key){
+  const me=S.currentUser||'';
+  if(!me){toast('Identifica-t per poder dir que no assistiràs.');return false;}
+  if(isAbsent(key,me)){
+    S.absences=(S.absences||[]).filter(a=>!(a.key===key&&a.personId===me));
+    save();renderMenu();markStale();
+    toast('Tornes a apunt 👍');
+    return true;
+  }
+  S.absences=S.absences||[];
+  S.absences.push({id:uid(),key:key,personId:me});
+  save();renderMenu();markStale();
+  toast('Anotat: no assistiràs a aquest àpat');
+  return true;
+}
+/* fila comuna dels modals d'àpat: botó d'assistència + resum real */
+function attendanceRow(key,m,btnId){
+  const amAbsent=isAbsent(key,S.currentUser);
+  const absNames=absencesFor(key).map(a=>{const p=personById(a.personId);return p?p.name:'Algú';});
+  return '<div class="row" style="margin-top:10px;align-items:center;gap:10px">'
+    +'<button type="button" class="btn btn-sm'+(amAbsent?' btn-primary':'')+'" id="'+btnId+'">'
+    +(amAbsent?'✅ Hi assistiré':'🚫 No assistiré')+'</button>'
+    +'<span class="muted tiny">Menjaran <b>'+mealRealDiners(key,m)+'</b> persones'
+    +(absNames.length?' · no assisteixen: '+esc(absNames.join(', ')):'')+'</span></div>';
+}
 function updateShopStatus(){
   const el=$('#shopStatus');if(!el)return;
   const staleLists=(S.shoppingLists||[]).filter(l=>l._fromMenu&&l._stale&&(l.items||[]).some(i=>!i.done));
@@ -1432,7 +1483,7 @@ function addMealFlow(key){
     let pool=S.recipes.filter(r=>!other||r.id!==other.recipeId);
     if(!pool.length)pool=S.recipes;
     const r=pool[Math.floor(Math.random()*pool.length)];
-    pushMeal(key,{recipeId:r.id,diners:S.diners},recurOf());
+    pushMeal(key,{recipeId:r.id,diners:defaultDiners()},recurOf());
     closeModal();
     toast('🎲 '+r.name);
   };
@@ -1513,7 +1564,7 @@ const TAGS={__fish:'🐟 Peix i marisc',__meat:'🍖 Carn',__poultry:'🍗 Aus i
       +'<div class="muted tiny">'+(tag?tag+' · ':'')+r.servings+' racions'+(r.time?' · '+r.time+' min':'')
       +(r.category?' · '+esc(r.category):'')+'</div></div>'
       +'<div style="display:flex;gap:6px;align-items:center"><span class="muted tiny">👥</span>'
-      +'<input type="number" min="1" max="12" value="'+S.diners+'" style="width:58px;padding:4px" data-diners-input>'
+      +'<input type="number" min="1" max="12" value="'+defaultDiners()+'" style="width:58px;padding:4px" data-diners-input>'
       +'<button class="btn btn-primary btn-sm" data-pick="'+r.id+'">Afegeix</button></div></div>';
     }).join('')+(rs.length>60?'<p class="empty-hint">…i '+(rs.length-60)+' més. Afiltra o cerca.</p>':null)||'<p class="empty-hint">Cap resultat.</p>';
   }
@@ -1521,7 +1572,7 @@ const TAGS={__fish:'🐟 Peix i marisc',__meat:'🍖 Carn',__poultry:'🍗 Aus i
   $('#pickerSearch').oninput=debounce(e=>draw(e.target.value),120);
   list.addEventListener('click',e=>{
     const b=e.target.closest('[data-pick]');if(!b)return;
-    const diners=Math.max(1,parseInt(b.closest('.shop-item').querySelector('[data-diners-input]').value,10)||S.diners);
+    const diners=Math.max(1,parseInt(b.closest('.shop-item').querySelector('[data-diners-input]').value,10)||defaultDiners());
     pushMeal(key,{recipeId:b.dataset.pick,diners:diners},recurOf());
     closeModal();
   });
@@ -1561,7 +1612,8 @@ function openFreeMeal(key,idx,recurDefault){
     +'<div id="freeFields">'+freeFieldRow(0,first,firstColor)+'</div>'
     +'<button type="button" class="btn btn-sm" id="freeAdd">＋ Afegir camp</button>'
     +'<div class="row" style="margin-top:10px"><div style="width:120px"><label>Comensals</label>'
-    +'<input type="number" min="1" max="12" id="freeDiners" value="'+(editing?editing.diners:S.diners)+'"></div></div>'
+    +'<input type="number" min="1" max="12" id="freeDiners" value="'+(editing?editing.diners:defaultDiners())+'"></div></div>'
+    +(editing?attendanceRow(key,editing,'attBtn'):'')
     +recurRow
     +'<div class="modal-foot"><span class="muted tiny">No genera ingredients a la llista de compra</span>'
     +'<div style="display:flex;gap:8px">'
@@ -1598,7 +1650,7 @@ function openFreeMeal(key,idx,recurDefault){
       vals.push({note:note,color:on?(on.dataset.color||''):''});
     });
     if(!vals.length){alert('Escriu què es menjarà (ex. «Sopar fora»).');return;}
-    const diners=Math.max(1,parseInt($('#freeDiners').value,10)||S.diners);
+    const diners=Math.max(1,parseInt($('#freeDiners').value,10)||defaultDiners());
     if(editing){
       editing.note=vals[0].note;editing.color=vals[0].color;editing.diners=diners;
       vals.slice(1).forEach(v=>{(S.menu[key]=S.menu[key]||[]).push(makeFreeMeal(v.note,v.color,diners));});
@@ -1611,6 +1663,8 @@ function openFreeMeal(key,idx,recurDefault){
     closeModal();
   };
   fields.querySelector('.fnote').addEventListener('keydown',e=>{if(e.key==='Enter')$('#freeOk').click();});
+  const att=$('#attBtn');
+  if(att)att.onclick=()=>{if(toggleAbsent(key))openFreeMeal(key,idx);};
   const del=$('#freeDel');
   if(del)del.onclick=()=>{closeModal();confirmRemoveMeal(key,idx);};
 }
@@ -1623,6 +1677,7 @@ function openMealEditor(key,idx){
   openModal('<h2>'+(r?esc(r.name):'Àpat')+'</h2>'
     +'<label>Comensals d\'aquest àpat</label>'
     +'<input type="number" min="1" max="12" id="mealDiners" value="'+m.diners+'" style="max-width:110px">'
+    +attendanceRow(key,m,'attBtn')
     +'<details class="steps"><summary>Ingredients ('+(r?r.ingredients.length:0)+')</summary>'
     +(r?'<ul>'+r.ingredients.map(i=>'<li>'+esc(i.qty||'')+' '+esc(i.unit||'')+' '+esc(i.name)+'</li>').join('')+'</ul>':'')
     +(r&&r.steps?'<ol>'+r.steps.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ol>':'')
@@ -1633,6 +1688,7 @@ function openMealEditor(key,idx){
     +'<button class="btn btn-primary" id="mealOk">D\'acord</button></div></div>');
   $('#mealOk').onclick=()=>{m.diners=Math.max(1,parseInt($('#mealDiners').value,10)||2);save();renderMenu();markStale();closeModal();};
   $('#mealDel').onclick=()=>{closeModal();confirmRemoveMeal(key,idx);};
+  $('#attBtn').onclick=()=>{if(toggleAbsent(key))openMealEditor(key,idx);};
   const mv=$('#mealView');
   if(mv)mv.onclick=()=>{closeModal();viewRecipe(r.id);};
 }
@@ -1672,7 +1728,7 @@ document.addEventListener('drop',e=>{
   e.preventDefault();slot.classList.remove('dragover');
   const key=slot.dataset.dropKey;
   if(dragData.type==='new'){
-    pushMeal(key,{recipeId:dragData.recipeId,diners:S.diners});
+    pushMeal(key,{recipeId:dragData.recipeId,diners:defaultDiners()});
   }else if(dragData.type==='move'&&dragData.key!==key){
     const arr=S.menu[dragData.key]||[];
     const m=arr.splice(dragData.idx,1)[0];
@@ -2000,7 +2056,8 @@ function collectMenuIngredients(dayFilter){
     if(dayFilter&&dayFilter.length&&!dayFilter.includes(key.split('|')[0]))return;
     (S.menu[key]||[]).forEach(meal=>{
       const r=mealRecipe(meal);if(!r)return; /* àpats lliures: res a comprar */
-      const factor=meal.diners/(r.servings||meal.diners||2);
+      const md=mealRealDiners(key,meal);     /* té en compte els "No assistiré" */
+      const factor=md/(r.servings||md||2);
       r.ingredients.forEach(ing=>{
         const rawName=ing.name.trim();
         if(isPantryItem(rawName))return; /* despesa: va a la línia final, no és ítem */
@@ -2268,21 +2325,26 @@ $('#shopList').addEventListener('click',e=>{
   }
 });
 
-/* extra manual */
-function fillExtraCat(){
-  const sel=$('#extraCat');
-  sel.innerHTML=S.categories.map(c=>'<option>'+esc(c)+'</option>').join('');
+/* extra manual: nom + quantitat ("2 kg" -> qty 2, unit 'kg'); la categoria
+   es dedueix del nom (abans hi havia un desplegable de tipus que molestava) */
+function parseQtyText(txt){
+  const m=String(txt||'').trim().replace(',','.').match(/^(\d+(?:\.\d+)?)\s*(.*)$/);
+  if(!m)return {qty:null,unit:''};
+  return {qty:parseFloat(m[1]),unit:m[2].trim()};
 }
 $('#addExtraBtn').onclick=()=>{
   const l=curList();
   if(!l){toast('Crea o obre una llista primer.');return;}
   const name=$('#extraName').value.trim();
   if(!name)return;
-  l.items.push({id:uid(),name:name,qty:null,unit:'',category:$('#extraCat').value,done:false,extra:true,from:[]});
-  $('#extraName').value='';save();renderShopping();renderLists();updateShopBadge();
+  const q=parseQtyText($('#extraQty').value);
+  l.items.push({id:uid(),name:name,qty:q.qty,unit:q.unit,category:guessCategory(name),done:false,extra:true,from:[]});
+  $('#extraName').value='';$('#extraQty').value='';
+  save();renderShopping();renderLists();updateShopBadge();
   toast('Afegit a la llista');
 };
 $('#extraName').addEventListener('keydown',e=>{if(e.key==='Enter')$('#addExtraBtn').click();});
+$('#extraQty').addEventListener('keydown',e=>{if(e.key==='Enter')$('#addExtraBtn').click();});
 
 /* ============ GENERAR LLISTA DES DEL MENÚ (setmana o dies) ============ */
 function openGenerateListModal(){

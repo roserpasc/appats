@@ -960,11 +960,11 @@ $('#catChips').addEventListener('click',e=>{
   const used=S.shopping.items.some(i=>(i.category||'Altres')===S.categories[idx]);
   if(used&&!confirm('Hi ha productes amb aquesta categoria. Eliminar igualment?'))return;
   S.categories.splice(idx,1);
-  save();renderCatChips();fillExtraCat();
+  save();renderCatChips();
 });
 $('#addCatBtn').onclick=()=>{
   const v=$('#newCatInput').value.trim();
-  if(v&&!S.categories.includes(v)){S.categories.push(v);save();renderCatChips();fillExtraCat();}
+  if(v&&!S.categories.includes(v)){S.categories.push(v);save();renderCatChips();}
   $('#newCatInput').value='';
 };
 $('#importBankBtn').onclick=()=>{
@@ -1069,7 +1069,6 @@ function boot(doSeed){
   renderWeekBar();
   renderMenu();
   renderRecipes();
-  fillExtraCat();
   renderShopping();
   renderPeople();
   renderPayerSelect();
